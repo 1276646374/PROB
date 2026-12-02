@@ -1,0 +1,20 @@
+PROB2 = official orrzohar/PROB (clean, no local method mods)
+
+Env: conda activate prob
+Data: data/OWOD -> /root/autodl-tmp/lwj/Data/OWOD
+  (Annotations / JPEGImages / ImageSets)
+Backbone: models/dino_resnet50_pretrain.pth
+CUDA ops: already built into the prob env (models/ops/make.sh)
+
+Compat notes (env-only, not method):
+  - wandb_project '' disables wandb (main sets wandb=None)
+  - open_world_eval.py: np.bool -> bool  (numpy>=1.24)
+  - accumulation_steps ported from PROB_upstream (2GPU: batch 3 x accum 4 = eff 24;
+    official paper-ish: batch 5 x 4GPU ≈ 20)
+
+Smoke 2ep (2 GPU, no wandb):
+  cd /root/autodl-tmp/lwj/PROB2
+  bash configs/SMOKE_2EP.sh
+
+Eval:
+  bash configs/EVAL_M_OWOD_BENCHMARK.sh
