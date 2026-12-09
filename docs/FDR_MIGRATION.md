@@ -1,5 +1,10 @@
 # FDR + GO-LSD 迁移进度（PROB / Deformable DETR）
 
+> 宏观文档：  
+> - 思想大纲：`docs/思想大纲.md`  
+> - 任务计划：`docs/任务计划.md`  
+> 本文只记**逐步进度、改了什么、如何回退**。
+
 目标：把 D-FINE 的 **FDR**（细粒度分布细化）和 **GO-LSD**（全局最优定位自蒸馏）接到本仓库的 `prob` 路径上，并保留 PROB 的 **ProbObjectness** 与 OWOD 逻辑。
 
 远程仓库：`https://github.com/1276646374/PROB`  
