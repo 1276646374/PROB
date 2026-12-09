@@ -160,6 +160,12 @@ def get_args_parser():
                         help='[FDR] weighting-function curvature')
     parser.add_argument('--fgl_loss_coef', default=0.15, type=float,
                         help='[FDR] weight for Fine-Grained Localization loss')
+    parser.add_argument('--fdr_decoder_refine', dest='fdr_decoder_refine',
+                        action='store_true', default=True,
+                        help='[FDR] feed FDR boxes into decoder references (default on with --use_fdr)')
+    parser.add_argument('--no_fdr_decoder_refine', dest='fdr_decoder_refine',
+                        action='store_false',
+                        help='[FDR] disable decoder reference updates (post-hoc FDR only)')
     # [GO-LSD] Stage-3 — requires --use_fdr
     parser.add_argument('--use_golsd', default=False, action='store_true',
                         help='[GO-LSD] enable localization self-distillation (requires --use_fdr)')

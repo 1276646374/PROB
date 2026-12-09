@@ -122,7 +122,7 @@ class DeformableDETR(nn.Module):
     def __init__(self, backbone, transformer, num_classes, num_queries, num_feature_levels,
                  aux_loss=True, with_box_refine=False, two_stage=False,
                  # [FDR] BEGIN optional Fine-grained Distribution Refinement (D-FINE style)
-                 use_fdr=False, reg_max=32, reg_scale=4.0
+                 use_fdr=False, reg_max=32, reg_scale=4.0, fdr_decoder_refine=True
                  # [FDR] END
                  ):
         """ Initializes the model.
@@ -137,6 +137,7 @@ class DeformableDETR(nn.Module):
             two_stage: two-stage Deformable DETR
             use_fdr: [FDR] if True, decode boxes from edge distributions (Stage-2)
             reg_max / reg_scale: [FDR] distribution bins / weighting curvature
+            fdr_decoder_refine: [FDR] feed FDR boxes into next-layer attention refs
         """
         super().__init__()
         self.num_queries = num_queries
@@ -146,6 +147,7 @@ class DeformableDETR(nn.Module):
         self.use_fdr = use_fdr
         self.reg_max = reg_max
         self.reg_scale = reg_scale
+        self.fdr_decoder_refine = bool(use_fdr and fdr_decoder_refine)
         
         self.class_embed = nn.Linear(hidden_dim, num_classes)
         self.bbox_embed = MLP(hidden_dim, hidden_dim, 4, 3)
@@ -192,7 +194,9 @@ class DeformableDETR(nn.Module):
 
         # if two-stage, the last class_embed and bbox_embed is for region proposal generation
         num_pred = (transformer.decoder.num_layers + 1) if two_stage else transformer.decoder.num_layers
-        if with_box_refine:
+        # [FDR] classic iterative refine conflicts with FDR decoder refine — prefer FDR when both requested
+        use_classic_iter_refine = with_box_refine and not self.fdr_decoder_refine
+        if use_classic_iter_refine:
             self.class_embed = _get_clones(self.class_embed, num_pred)
             self.bbox_embed = _get_clones(self.bbox_embed, num_pred)
             self.prob_obj_head =  _get_clones(self.prob_obj_head, num_pred)
@@ -214,15 +218,27 @@ class DeformableDETR(nn.Module):
         # [FDR] BEGIN — distribution head (inactive unless use_fdr=True)
         # Classic bbox_embed is kept as the *initial* box predictor at layer 0.
         # Subsequent layers residual-refine corner logits, then Integral→distance2bbox.
+        # Stage-4.1: always clone per-layer FDR heads (no shared module across layers).
         if self.use_fdr:
             from .fdr import FDRHead, Integral
             fdr_head = FDRHead(hidden_dim, reg_max=reg_max)
-            if with_box_refine:
-                self.fdr_head = _get_clones(fdr_head, num_pred)
-            else:
-                self.fdr_head = nn.ModuleList([fdr_head for _ in range(num_pred)])
+            self.fdr_head = _get_clones(fdr_head, num_pred)
             self.fdr_integral = Integral(reg_max)
             self.register_buffer('fdr_up', torch.ones(1))
+            # Wire decoder-side refine (D-FINE-like reference updates)
+            if self.fdr_decoder_refine:
+                dec = self.transformer.decoder
+                dec.fdr_decoder_refine = True
+                dec.fdr_head = self.fdr_head
+                dec.fdr_integral = self.fdr_integral
+                dec.fdr_bbox_init = self.bbox_embed[0]
+                dec.fdr_up = self.fdr_up
+                dec.reg_max = reg_max
+                dec.reg_scale = reg_scale
+                print('[FDR] decoder refine ON: FDR boxes update next-layer references; '
+                      f'independent fdr_head x{num_pred}')
+            else:
+                print(f'[FDR] decoder refine OFF: post-hoc FDR decode only; independent fdr_head x{num_pred}')
         else:
             self.fdr_head = None
             self.fdr_integral = None
@@ -281,41 +297,56 @@ class DeformableDETR(nn.Module):
         init_boxes = None
         prev_corners = None
 
+        # [FDR] if decoder refine ran, reuse its boxes/corners (heads already applied inside decoder)
+        dec = self.transformer.decoder
+        fdr_from_decoder = (
+            self.use_fdr and self.fdr_decoder_refine
+            and getattr(dec, 'fdr_inter_boxes', None) is not None
+        )
+
         for lvl in range(hs.shape[0]):
-            if lvl == 0:
-                reference = init_reference
-            else:
-                reference = inter_references[lvl - 1]
-            reference = inverse_sigmoid(reference)
             outputs_class = self.class_embed[lvl](hs[lvl])
             outputs_objectness = self.prob_obj_head[lvl](hs[lvl])
 
-            # ----- original 4-D box branch (still used as FDR layer-0 initial box) -----
-            tmp = self.bbox_embed[lvl](hs[lvl])
-            if reference.shape[-1] == 4:
-                tmp += reference
-            else:
-                assert reference.shape[-1] == 2
-                tmp[..., :2] += reference
-            outputs_coord_classic = tmp.sigmoid()
-
-            # [FDR] BEGIN — decode boxes from residual edge distributions
-            if self.use_fdr:
-                from .fdr import weighting_function, distance2bbox
+            if fdr_from_decoder:
+                # [FDR] boxes/corners already computed during attention refine
+                outputs_coord = dec.fdr_inter_boxes[lvl]
+                outputs_corners.append(dec.fdr_inter_corners[lvl])
                 if lvl == 0:
-                    init_boxes = outputs_coord_classic
-                    corners = self.fdr_head[lvl](hs[lvl])
-                else:
-                    corners = self.fdr_head[lvl](hs[lvl]) + prev_corners
-                prev_corners = corners
-                project = weighting_function(self.reg_max, self.fdr_up, self.reg_scale)
-                dist = self.fdr_integral(corners, project)
-                outputs_coord = distance2bbox(init_boxes, dist, self.reg_scale)
-                outputs_corners.append(corners)
+                    init_boxes = dec.fdr_init_boxes
             else:
-                # original PROB / Deformable DETR path
-                outputs_coord = outputs_coord_classic
-            # [FDR] END
+                if lvl == 0:
+                    reference = init_reference
+                else:
+                    reference = inter_references[lvl - 1]
+                reference = inverse_sigmoid(reference)
+
+                # ----- original 4-D box branch (still used as FDR layer-0 initial box) -----
+                tmp = self.bbox_embed[lvl](hs[lvl])
+                if reference.shape[-1] == 4:
+                    tmp += reference
+                else:
+                    assert reference.shape[-1] == 2
+                    tmp[..., :2] += reference
+                outputs_coord_classic = tmp.sigmoid()
+
+                # [FDR] BEGIN — post-hoc decode (ablation: --no_fdr_decoder_refine)
+                if self.use_fdr:
+                    from .fdr import weighting_function, distance2bbox
+                    if lvl == 0:
+                        init_boxes = outputs_coord_classic
+                        corners = self.fdr_head[lvl](hs[lvl])
+                    else:
+                        corners = self.fdr_head[lvl](hs[lvl]) + prev_corners
+                    prev_corners = corners
+                    project = weighting_function(self.reg_max, self.fdr_up, self.reg_scale)
+                    dist = self.fdr_integral(corners, project)
+                    outputs_coord = distance2bbox(init_boxes, dist, self.reg_scale)
+                    outputs_corners.append(corners)
+                else:
+                    # original PROB / Deformable DETR path
+                    outputs_coord = outputs_coord_classic
+                # [FDR] END
 
             outputs_classes.append(outputs_class)
             outputs_coords.append(outputs_coord)
@@ -793,7 +824,12 @@ class ExemplarSelection(nn.Module):
         return [image_sorted_scores]
 
     def forward(self, samples, outputs, targets):
-        outputs_without_aux = {k: v for k, v in outputs.items() if k != 'aux_outputs' and k != 'enc_outputs' and k !='pred_obj'}
+        # drop obj + FDR extras (same keys as SetCriterion matching view)
+        outputs_without_aux = {
+            k: v for k, v in outputs.items()
+            if k not in ('aux_outputs', 'enc_outputs', 'pred_obj',
+                         'pred_corners', 'pred_boxes_init')
+        }
         indices = self.matcher(outputs_without_aux, targets)       
         return self.calc_energy_per_image(outputs, targets, indices)
 
@@ -813,6 +849,7 @@ def build(args):
     reg_max = getattr(args, 'reg_max', 32)
     reg_scale = getattr(args, 'reg_scale', 4.0)
     fgl_loss_coef = getattr(args, 'fgl_loss_coef', 0.15)
+    fdr_decoder_refine = getattr(args, 'fdr_decoder_refine', True)
     # [GO-LSD]
     use_golsd = getattr(args, 'use_golsd', False)
     golsd_temp = getattr(args, 'golsd_temp', 5.0)
@@ -834,6 +871,7 @@ def build(args):
         use_fdr=use_fdr,
         reg_max=reg_max,
         reg_scale=reg_scale,
+        fdr_decoder_refine=fdr_decoder_refine,
     )
     
     if args.masks:

@@ -1,6 +1,6 @@
 # `models/fdr` — D-FINE 定位增强（接入 PROB 用）
 
-> **阶段 3 状态**：`--use_fdr` / `--use_golsd` 均可接进 `prob_deformable_detr`（默认关闭 = 原 PROB）。
+> **阶段 4.1 状态**：`--use_fdr` / `--use_golsd` 可接；`use_fdr` 时每层独立 FDR 头，默认把 FDR 框写回 decoder 参考点（`--no_fdr_decoder_refine` 可关）。
 
 ## 模块关系
 

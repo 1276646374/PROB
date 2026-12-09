@@ -330,6 +330,18 @@ class DeformableTransformerDecoder(nn.Module):
         # hack implementation for iterative bounding box refinement and two-stage Deformable DETR
         self.bbox_embed = None
         self.class_embed = None
+        # [FDR] BEGIN — optional FDR iterative reference refine (wired from DeformableDETR)
+        self.fdr_decoder_refine = False
+        self.fdr_head = None
+        self.fdr_integral = None
+        self.fdr_bbox_init = None
+        self.fdr_up = None
+        self.reg_max = 32
+        self.reg_scale = 4.0
+        self.fdr_init_boxes = None
+        self.fdr_inter_corners = None
+        self.fdr_inter_boxes = None
+        # [FDR] END
 
     def forward(self, tgt, reference_points, src, src_spatial_shapes, src_level_start_index, src_valid_ratios,
                 query_pos=None, src_padding_mask=None):
@@ -338,6 +350,12 @@ class DeformableTransformerDecoder(nn.Module):
         intermediate = []
         # intermediate_attention_feature = []
         intermediate_reference_points = []
+        # [FDR]
+        fdr_corners_list = []
+        fdr_boxes_list = []
+        prev_corners = None
+        init_boxes = None
+
         for lid, layer in enumerate(self.layers):
             if reference_points.shape[-1] == 4:
                 reference_points_input = reference_points[:, :, None] \
@@ -359,10 +377,44 @@ class DeformableTransformerDecoder(nn.Module):
                     new_reference_points[..., :2] = tmp[..., :2] + inverse_sigmoid(reference_points)
                     new_reference_points = new_reference_points.sigmoid()
                 reference_points = new_reference_points.detach()
+            # [FDR] BEGIN — D-FINE-style: decode FDR box and feed next-layer attention
+            elif self.fdr_decoder_refine:
+                from models.fdr import weighting_function, distance2bbox
+                if lid == 0:
+                    tmp = self.fdr_bbox_init(output)
+                    if reference_points.shape[-1] == 4:
+                        tmp = tmp + inverse_sigmoid(reference_points)
+                    else:
+                        assert reference_points.shape[-1] == 2
+                        tmp = tmp.clone()
+                        tmp[..., :2] = tmp[..., :2] + inverse_sigmoid(reference_points)
+                    init_boxes = tmp.sigmoid()
+                    corners = self.fdr_head[lid](output)
+                else:
+                    corners = self.fdr_head[lid](output) + prev_corners
+                prev_corners = corners
+                project = weighting_function(self.reg_max, self.fdr_up, self.reg_scale)
+                dist = self.fdr_integral(corners, project)
+                new_boxes = distance2bbox(init_boxes, dist, self.reg_scale)
+                reference_points = new_boxes.detach()
+                fdr_corners_list.append(corners)
+                fdr_boxes_list.append(new_boxes)
+            # [FDR] END
 
             if self.return_intermediate:
                 intermediate.append(output)
                 intermediate_reference_points.append(reference_points)
+
+        # [FDR] expose stacked intermediates for the DETR head (None when refine off)
+        if self.fdr_decoder_refine and fdr_corners_list:
+            self.fdr_init_boxes = init_boxes
+            self.fdr_inter_corners = torch.stack(fdr_corners_list)
+            self.fdr_inter_boxes = torch.stack(fdr_boxes_list)
+        else:
+            self.fdr_init_boxes = None
+            self.fdr_inter_corners = None
+            self.fdr_inter_boxes = None
+        # [FDR] END stash
 
         if self.return_intermediate:
             return torch.stack(intermediate), torch.stack(intermediate_reference_points)

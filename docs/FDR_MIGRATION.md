@@ -26,11 +26,14 @@
 
 ## 当前进度
 
-**Step 4 — 配置与对照（已完成，待你拍板默认策略）**
+**Step 4.1 — 结构补缝（待你验收）**
 
-- Tag：`fdr-step4-config`
-- 对照入口与结果：`docs/FDR_RESULTS.md`；配置见下 Step 4
-- 下一目标：按你的决定做完整 t1 长训，或保持工程默认双关
+- Tag：`fdr-step4.1-refine`
+- ① `use_fdr` 时 **每层独立** `fdr_head`（`_get_clones`）
+- ② 默认 **decoder refine ON**：层间用 FDR 框更新注意力参考点；`--no_fdr_decoder_refine` 可退回仅事后解码
+- 关 `--use_fdr` = 原 PROB；单步 smoke：off / refine / post-hoc 均 OK
+- **注意**：旧 smoke ckpt（step2/3）与本步结构不完全同构，长训请重新开跑，勿直接当续训公平对照
+- 下一目标：你验收后 → 完整 t1 长训 C（或 B+C）
 
 ---
 
@@ -112,6 +115,16 @@
 | 修改文件 | `tools/analyze_known_unk_{scores,distance}.py`（补 FDR/GO-LSD 开关）、文档 |
 | 验证 | 全量 10246 图 A/B/C median 表（见 RESULTS）；B/C 为 1-epoch smoke，IoU 暂低于 A |
 | 回退 | `git checkout fdr-step3-golsd` |
+
+### Step 4.1 — 结构补缝
+
+| 项 | 内容 |
+|----|------|
+| Tag | `fdr-step4.1-refine` |
+| 做了什么 | 独立 `fdr_head`；decoder 内 FDR 参考点更新；CLI `--no_fdr_decoder_refine` |
+| 修改文件 | `models/deformable_transformer.py`、`models/prob_deformable_detr.py`、`main_open_world.py`、文档 |
+| 验证 | 双关 / FDR+refine / FDR+post-hoc 单步 forward+backward |
+| 回退 | `git checkout fdr-step4-config` |
 
 ---
 
