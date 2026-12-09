@@ -150,6 +150,20 @@ def get_args_parser():
     parser.add_argument('--obj_temp', default=1, type=float)
     parser.add_argument('--freeze_prob_model', default=False, action='store_true', help='freeze model probabistic estimation')
 
+    ################ FDR (D-FINE style) — Stage-2 ################
+    # Default OFF → original PROB box regression. See docs/任务计划.md
+    parser.add_argument('--use_fdr', default=False, action='store_true',
+                        help='[FDR] use fine-grained distribution refinement for boxes')
+    parser.add_argument('--reg_max', default=32, type=int,
+                        help='[FDR] max bin index (bins = reg_max+1)')
+    parser.add_argument('--reg_scale', default=4.0, type=float,
+                        help='[FDR] weighting-function curvature')
+    parser.add_argument('--fgl_loss_coef', default=0.15, type=float,
+                        help='[FDR] weight for Fine-Grained Localization loss')
+    # GO-LSD placeholder (Stage-3); ignored until wired
+    parser.add_argument('--use_golsd', default=False, action='store_true',
+                        help='[GO-LSD] enable localization self-distillation (Stage-3)')
+
     
     # Exemplar replay selection
     parser.add_argument('--num_inst_per_class', default=50, type=int, help="number of instances per class")

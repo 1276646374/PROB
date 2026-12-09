@@ -26,11 +26,12 @@
 
 ## 当前进度
 
-**Step 1 — scaffold（已完成，待你验收）**
+**Step 2 — FDR（已完成，待你验收）**
 
-- Tag：`fdr-step1-scaffold`
-- 已建 `models/fdr/` 全套模块；**未**修改 `prob_deformable_detr` / decoder / 训练入口
-- 下一目标：**Step 2 — 接通 FDR**（需你拍板「进入阶段2」）
+- Tag：`fdr-step2-fdr`
+- `--use_fdr` 可开关；关闭时走原 4 维框；开启时分布细化 + `loss_fgl`
+- **未改** `deformable_transformer.py`（注意力参考点仍按原逻辑；FDR 在 DETR 头侧解码框）
+- 下一目标：**Step 3 — GO-LSD**（需你拍板）
 
 ---
 
@@ -68,10 +69,22 @@
 | `models/fdr/fgl_loss.py` | FGL 损失（可调用，训练未接） |
 | `models/fdr/golsd.py` | GO-LSD 骨架（`compute_loss` 显式未实现） |
 
-### Step 2 — FDR（待做）
+### Step 2 — FDR
 
-- 接入分布头 + FGL；旧 bbox MLP 路径注释保留并用开关切换
-- Tag 计划：`fdr-step2-fdr`
+| 项 | 内容 |
+|----|------|
+| Tag | `fdr-step2-fdr` |
+| 做了什么 | 旁路接通 FDRHead + Integral 解码；FGL 进 Criterion；CLI 开关 |
+| 新增文件 | （沿用 `models/fdr/*`） |
+| 修改文件 | `models/prob_deformable_detr.py`（`[FDR]` 标记）、`main_open_world.py`（参数） |
+| 验证 | 开关 off/on 前向；on 时 `loss_fgl` + backward |
+| 回退 | `git checkout fdr-step1-scaffold` |
+
+**行为摘要**
+
+- `use_fdr=0`：输出仅 `pred_logits/boxes/obj`（+aux），与原先一致。  
+- `use_fdr=1`：层 0 用原 `bbox_embed` 得 `pred_boxes_init`；各层残差 `pred_corners`；解码框作 `pred_boxes`；损失增加 `loss_fgl`。  
+- 新参数：`--use_fdr --reg_max 32 --reg_scale 4.0 --fgl_loss_coef 0.15`  
 
 ### Step 3 — GO-LSD（待做）
 

@@ -120,7 +120,11 @@ class FullProbObjectnessHead(nn.Module):
 class DeformableDETR(nn.Module):
     """ This is the Deformable DETR module that performs object detection """
     def __init__(self, backbone, transformer, num_classes, num_queries, num_feature_levels,
-                 aux_loss=True, with_box_refine=False, two_stage=False):
+                 aux_loss=True, with_box_refine=False, two_stage=False,
+                 # [FDR] BEGIN optional Fine-grained Distribution Refinement (D-FINE style)
+                 use_fdr=False, reg_max=32, reg_scale=4.0
+                 # [FDR] END
+                 ):
         """ Initializes the model.
         Parameters:
             backbone: torch module of the backbone to be used. See backbone.py
@@ -131,11 +135,17 @@ class DeformableDETR(nn.Module):
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
             with_box_refine: iterative bounding box refinement
             two_stage: two-stage Deformable DETR
+            use_fdr: [FDR] if True, decode boxes from edge distributions (Stage-2)
+            reg_max / reg_scale: [FDR] distribution bins / weighting curvature
         """
         super().__init__()
         self.num_queries = num_queries
         self.transformer = transformer
         hidden_dim = transformer.d_model
+        # [FDR]
+        self.use_fdr = use_fdr
+        self.reg_max = reg_max
+        self.reg_scale = reg_scale
         
         self.class_embed = nn.Linear(hidden_dim, num_classes)
         self.bbox_embed = MLP(hidden_dim, hidden_dim, 4, 3)
@@ -201,6 +211,23 @@ class DeformableDETR(nn.Module):
             for box_embed in self.bbox_embed:
                 nn.init.constant_(box_embed.layers[-1].bias.data[2:], 0.0)
 
+        # [FDR] BEGIN — distribution head (inactive unless use_fdr=True)
+        # Classic bbox_embed is kept as the *initial* box predictor at layer 0.
+        # Subsequent layers residual-refine corner logits, then Integral→distance2bbox.
+        if self.use_fdr:
+            from .fdr import FDRHead, Integral
+            fdr_head = FDRHead(hidden_dim, reg_max=reg_max)
+            if with_box_refine:
+                self.fdr_head = _get_clones(fdr_head, num_pred)
+            else:
+                self.fdr_head = nn.ModuleList([fdr_head for _ in range(num_pred)])
+            self.fdr_integral = Integral(reg_max)
+            self.register_buffer('fdr_up', torch.ones(1))
+        else:
+            self.fdr_head = None
+            self.fdr_integral = None
+        # [FDR] END
+
     def forward(self, samples: NestedTensor):
         """ The forward expects a NestedTensor, which consists of:
                - samples.tensor: batched images, of shape [batch_size x 3 x H x W]
@@ -249,6 +276,10 @@ class DeformableDETR(nn.Module):
         outputs_classes = []
         outputs_coords = []
         outputs_objectnesses = []
+        # [FDR]
+        outputs_corners = []
+        init_boxes = None
+        prev_corners = None
 
         for lvl in range(hs.shape[0]):
             if lvl == 0:
@@ -259,14 +290,33 @@ class DeformableDETR(nn.Module):
             outputs_class = self.class_embed[lvl](hs[lvl])
             outputs_objectness = self.prob_obj_head[lvl](hs[lvl])
 
+            # ----- original 4-D box branch (still used as FDR layer-0 initial box) -----
             tmp = self.bbox_embed[lvl](hs[lvl])
             if reference.shape[-1] == 4:
                 tmp += reference
             else:
                 assert reference.shape[-1] == 2
                 tmp[..., :2] += reference
-                
-            outputs_coord = tmp.sigmoid()
+            outputs_coord_classic = tmp.sigmoid()
+
+            # [FDR] BEGIN — decode boxes from residual edge distributions
+            if self.use_fdr:
+                from .fdr import weighting_function, distance2bbox
+                if lvl == 0:
+                    init_boxes = outputs_coord_classic
+                    corners = self.fdr_head[lvl](hs[lvl])
+                else:
+                    corners = self.fdr_head[lvl](hs[lvl]) + prev_corners
+                prev_corners = corners
+                project = weighting_function(self.reg_max, self.fdr_up, self.reg_scale)
+                dist = self.fdr_integral(corners, project)
+                outputs_coord = distance2bbox(init_boxes, dist, self.reg_scale)
+                outputs_corners.append(corners)
+            else:
+                # original PROB / Deformable DETR path
+                outputs_coord = outputs_coord_classic
+            # [FDR] END
+
             outputs_classes.append(outputs_class)
             outputs_coords.append(outputs_coord)
             outputs_objectnesses.append(outputs_objectness)
@@ -275,10 +325,21 @@ class DeformableDETR(nn.Module):
         outputs_coord = torch.stack(outputs_coords)
         outputs_objectness = torch.stack(outputs_objectnesses)
 
-        out = {'pred_logits': outputs_class[-1], 'pred_boxes': outputs_coord[-1], 'pred_obj':outputs_objectness[-1]} 
-        
+        out = {'pred_logits': outputs_class[-1], 'pred_boxes': outputs_coord[-1], 'pred_obj':outputs_objectness[-1]}
+
+        # [FDR] expose corners + initial boxes for FGL
+        if self.use_fdr:
+            outputs_corner = torch.stack(outputs_corners)
+            out['pred_corners'] = outputs_corner[-1]
+            out['pred_boxes_init'] = init_boxes
+
         if self.aux_loss:
-            out['aux_outputs'] = self._set_aux_loss(outputs_class, outputs_coord, outputs_objectness)
+            if self.use_fdr:
+                out['aux_outputs'] = self._set_aux_loss(
+                    outputs_class, outputs_coord, outputs_objectness,
+                    outputs_corners=outputs_corner, init_boxes=init_boxes)
+            else:
+                out['aux_outputs'] = self._set_aux_loss(outputs_class, outputs_coord, outputs_objectness)
 
         if self.two_stage:
             enc_outputs_coord = enc_outputs_coord_unact.sigmoid()
@@ -286,12 +347,27 @@ class DeformableDETR(nn.Module):
         return out
 
     @torch.jit.unused
-    def _set_aux_loss(self, outputs_class, outputs_coord, objectness):
+    def _set_aux_loss(self, outputs_class, outputs_coord, objectness,
+                      outputs_corners=None, init_boxes=None):
         # this is a workaround to make torchscript happy, as torchscript
         # doesn't support dictionary with non-homogeneous values, such
         # as a dict having both a Tensor and a list.
-        return [{'pred_logits': a, 'pred_obj': b, 'pred_boxes': c}
-                for a, b, c in zip(outputs_class[:-1], objectness[:-1], outputs_coord[:-1])]
+        # [FDR] optional corners / init boxes for aux FGL
+        if outputs_corners is None:
+            return [{'pred_logits': a, 'pred_obj': b, 'pred_boxes': c}
+                    for a, b, c in zip(outputs_class[:-1], objectness[:-1], outputs_coord[:-1])]
+        return [
+            {
+                'pred_logits': a,
+                'pred_obj': b,
+                'pred_boxes': c,
+                'pred_corners': d,
+                'pred_boxes_init': init_boxes,
+            }
+            for a, b, c, d in zip(
+                outputs_class[:-1], objectness[:-1], outputs_coord[:-1], outputs_corners[:-1]
+            )
+        ]
 
 
 class SetCriterion(nn.Module):
@@ -300,7 +376,10 @@ class SetCriterion(nn.Module):
         1) we compute hungarian assignment between ground truth boxes and the outputs of the model
         2) we supervise each pair of matched ground-truth / prediction (supervise class and box)
     """
-    def __init__(self, num_classes, matcher, weight_dict, losses, invalid_cls_logits, hidden_dim, focal_alpha=0.25, empty_weight=0.1):
+    def __init__(self, num_classes, matcher, weight_dict, losses, invalid_cls_logits, hidden_dim,
+                 focal_alpha=0.25, empty_weight=0.1,
+                 # [FDR]
+                 use_fdr=False, reg_max=32, reg_scale=4.0):
         """ Create the criterion.
         Parameters:
             num_classes: number of object categories, omitting the special no-object category
@@ -308,6 +387,7 @@ class SetCriterion(nn.Module):
             weight_dict: dict containing as key the names of the losses and as values their relative weight.
             losses: list of all the losses to be applied. See get_loss for list of available losses.
             focal_alpha: alpha in Focal Loss
+            use_fdr: [FDR] enable Fine-Grained Localization loss
         """
         super().__init__()
         self.num_classes = num_classes
@@ -317,6 +397,16 @@ class SetCriterion(nn.Module):
         self.focal_alpha = focal_alpha
         
         self.empty_weight=empty_weight
+        # [FDR] BEGIN
+        self.use_fdr = use_fdr
+        self.reg_scale = reg_scale
+        if use_fdr:
+            from .fdr import FGLLoss
+            self.fgl_loss_fn = FGLLoss(reg_max=reg_max, reg_scale=reg_scale)
+            self.register_buffer('fdr_up', torch.ones(1))
+        else:
+            self.fgl_loss_fn = None
+        # [FDR] END
         self.invalid_cls_logits = invalid_cls_logits
         self.min_obj=-hidden_dim*math.log(0.9)
 
@@ -420,6 +510,27 @@ class SetCriterion(nn.Module):
         pred_obj = outputs["pred_obj"][idx]
         return  {'loss_obj_ll': torch.clamp(pred_obj, min=self.min_obj).sum()/ num_boxes}
 
+    # [FDR] BEGIN — Fine-Grained Localization on matched queries
+    def loss_fgl(self, outputs, targets, indices, num_boxes):
+        """Supervise FDR corner distributions vs GT edges (relative to init boxes)."""
+        if 'pred_corners' not in outputs or 'pred_boxes_init' not in outputs:
+            device = outputs['pred_boxes'].device
+            return {'loss_fgl': torch.zeros((), device=device)}
+
+        idx = self._get_src_permutation_idx(indices)
+        if idx[0].numel() == 0:
+            return {'loss_fgl': outputs['pred_corners'].sum() * 0.0}
+
+        src_corners = outputs['pred_corners'][idx]
+        src_ref = outputs['pred_boxes_init'][idx]
+        target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+        target_xyxy = box_ops.box_cxcywh_to_xyxy(target_boxes)
+        loss = self.fgl_loss_fn(
+            src_corners, src_ref, target_xyxy, weight=None, up=self.fdr_up
+        )
+        return {'loss_fgl': loss}
+    # [FDR] END
+
     def _get_src_permutation_idx(self, indices):
         # permute predictions following indices
         batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indices)])
@@ -438,7 +549,9 @@ class SetCriterion(nn.Module):
             'cardinality': self.loss_cardinality,
             'boxes': self.loss_boxes,
             'obj_likelihood': self.loss_obj_likelihood,
-            'masks': self.loss_masks
+            'masks': self.loss_masks,
+            # [FDR]
+            'fgl': self.loss_fgl,
         }
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
@@ -450,7 +563,11 @@ class SetCriterion(nn.Module):
              targets: list of dicts, such that len(targets) == batch_size.
                       The expected keys in each dict depends on the losses applied, see each loss' doc
         """
-        outputs_without_aux = {k: v for k, v in outputs.items() if k != 'aux_outputs' and k != 'enc_outputs' and k !='pred_obj'}
+        # Matcher only needs logits/boxes; drop obj + FDR extras from the matching view
+        outputs_without_aux = {
+            k: v for k, v in outputs.items()
+            if k not in ('aux_outputs', 'enc_outputs', 'pred_obj', 'pred_corners', 'pred_boxes_init')
+        }
 
         # Retrieve the matching between the outputs of the last layer and the targets
         indices = self.matcher(outputs_without_aux, targets)
@@ -493,6 +610,9 @@ class SetCriterion(nn.Module):
             for loss in self.losses:
                 if loss == 'masks':
                     # Intermediate masks losses are too costly to compute, we ignore them.
+                    continue
+                # [FDR] encoder proposals have no corner distributions
+                if loss == 'fgl':
                     continue
                 kwargs = {}
                 if loss == 'labels':
@@ -601,6 +721,12 @@ def build(args):
     backbone = build_backbone(args)
     transformer = build_deforamble_transformer(args)
     
+    # [FDR] flags (default off → original PROB)
+    use_fdr = getattr(args, 'use_fdr', False)
+    reg_max = getattr(args, 'reg_max', 32)
+    reg_scale = getattr(args, 'reg_scale', 4.0)
+    fgl_loss_coef = getattr(args, 'fgl_loss_coef', 0.15)
+
     model = DeformableDETR(
         backbone,
         transformer,
@@ -610,6 +736,10 @@ def build(args):
         aux_loss=args.aux_loss,
         with_box_refine=args.with_box_refine,
         two_stage=args.two_stage,
+        # [FDR]
+        use_fdr=use_fdr,
+        reg_max=reg_max,
+        reg_scale=reg_scale,
     )
     
     if args.masks:
@@ -617,6 +747,10 @@ def build(args):
         
     matcher = build_matcher(args)
     weight_dict = {'loss_ce': args.cls_loss_coef, 'loss_bbox': args.bbox_loss_coef, 'loss_giou': args.giou_loss_coef, 'loss_obj_ll': args.obj_loss_coef}
+    # [FDR]
+    if use_fdr:
+        weight_dict['loss_fgl'] = fgl_loss_coef
+        print(f'[FDR] enabled: reg_max={reg_max}, reg_scale={reg_scale}, fgl_loss_coef={fgl_loss_coef}')
     
     if args.masks:
         weight_dict["loss_mask"] = args.mask_loss_coef
@@ -632,9 +766,17 @@ def build(args):
     losses = ['labels', 'boxes', 'cardinality','obj_likelihood']
     if args.masks:
         losses += ["masks"]
+    # [FDR]
+    if use_fdr:
+        losses.append('fgl')
 
         
-    criterion = SetCriterion(num_classes, matcher, weight_dict, losses, invalid_cls_logits, args.hidden_dim, focal_alpha=args.focal_alpha)
+    criterion = SetCriterion(
+        num_classes, matcher, weight_dict, losses, invalid_cls_logits, args.hidden_dim,
+        focal_alpha=args.focal_alpha,
+        # [FDR]
+        use_fdr=use_fdr, reg_max=reg_max, reg_scale=reg_scale,
+    )
     criterion.to(device)
     postprocessors = {'bbox': PostProcess(invalid_cls_logits, temperature=args.obj_temp/args.hidden_dim)}
     exemplar_selection = ExemplarSelection(args, num_classes, matcher, invalid_cls_logits, temperature=args.obj_temp/args.hidden_dim)

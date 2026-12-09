@@ -1,7 +1,7 @@
 # `models/fdr` — D-FINE 定位增强（接入 PROB 用）
 
-> **阶段 1 状态**：仅提供可 import 的模块与接口，**尚未**接入 `prob_deformable_detr` 训练/推理。  
-> 关闭任何未来开关时，原 PROB 行为不变。
+> **阶段 2 状态**：已由 `--use_fdr` 接入 `prob_deformable_detr`（默认关闭 = 原 PROB）。  
+> GO-LSD（`golsd.py`）仍为骨架，阶段 3 再接。
 
 ## 模块关系
 
