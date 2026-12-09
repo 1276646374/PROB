@@ -26,12 +26,12 @@
 
 ## 当前进度
 
-**Step 2 — FDR（已完成，待你验收）**
+**Step 3 — GO-LSD（已接通，待你验收）**
 
-- Tag：`fdr-step2-fdr`
-- `--use_fdr` 可开关；关闭时走原 4 维框；开启时分布细化 + `loss_fgl`
-- **未改** `deformable_transformer.py`（注意力参考点仍按原逻辑；FDR 在 DETR 头侧解码框）
-- 下一目标：**Step 3 — GO-LSD**（需你拍板）
+- Tag：`fdr-step3-golsd`
+- `--use_golsd` 依赖 `--use_fdr`；开启后 aux 层计 `loss_ddf`，boxes/FGL 用层间匹配并集
+- 默认：`golsd_temp=5.0`，`ddf_loss_coef=1.5`
+- 下一目标：**Step 4 — 配置与对照实验**（需你拍板）
 
 ---
 
@@ -86,10 +86,22 @@
 - `use_fdr=1`：层 0 用原 `bbox_embed` 得 `pred_boxes_init`；各层残差 `pred_corners`；解码框作 `pred_boxes`；损失增加 `loss_fgl`。  
 - 新参数：`--use_fdr --reg_max 32 --reg_scale 4.0 --fgl_loss_coef 0.15`  
 
-### Step 3 — GO-LSD（待做）
+### Step 3 — GO-LSD
 
-- 接入 GO-LSD / DDF
-- Tag 计划：`fdr-step3-golsd`
+| 项 | 内容 |
+|----|------|
+| Tag | `fdr-step3-golsd` |
+| 做了什么 | 实现 DDF；Criterion 并集匹配；CLI `--use_golsd/--golsd_temp/--ddf_loss_coef` |
+| 新增文件 | `configs/SMOKE_FDR_GOLSD_T1.sh` |
+| 修改文件 | `models/fdr/golsd.py`、`models/fdr/README.md`、`models/prob_deformable_detr.py`、`main_open_world.py`、文档 |
+| 验证 | 单步：`loss_ddf_*` 有限可反传；短训 smoke：`configs/SMOKE_FDR_GOLSD_T1.sh`（2 卡） |
+| 回退 | `git checkout fdr-step2-fdr` |
+
+**行为摘要**
+
+- `use_golsd=0`：与 Step 2 相同（仅 FDR 或原 PROB）。  
+- `use_golsd=1`（且 `use_fdr=1`）：浅层相对最深层 corner 分布做 KL；匹配用 IoU 权重，未匹配用教师 cls 置信度（屏蔽 invalid 类）。  
+- 新参数：`--use_golsd --golsd_temp 5.0 --ddf_loss_coef 1.5`
 
 ### Step 4 — config / 验证记录（待做）
 

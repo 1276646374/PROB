@@ -379,7 +379,9 @@ class SetCriterion(nn.Module):
     def __init__(self, num_classes, matcher, weight_dict, losses, invalid_cls_logits, hidden_dim,
                  focal_alpha=0.25, empty_weight=0.1,
                  # [FDR]
-                 use_fdr=False, reg_max=32, reg_scale=4.0):
+                 use_fdr=False, reg_max=32, reg_scale=4.0,
+                 # [GO-LSD]
+                 use_golsd=False, golsd_temp=5.0):
         """ Create the criterion.
         Parameters:
             num_classes: number of object categories, omitting the special no-object category
@@ -388,6 +390,7 @@ class SetCriterion(nn.Module):
             losses: list of all the losses to be applied. See get_loss for list of available losses.
             focal_alpha: alpha in Focal Loss
             use_fdr: [FDR] enable Fine-Grained Localization loss
+            use_golsd: [GO-LSD] enable DDF self-distillation (requires use_fdr)
         """
         super().__init__()
         self.num_classes = num_classes
@@ -399,6 +402,7 @@ class SetCriterion(nn.Module):
         self.empty_weight=empty_weight
         # [FDR] BEGIN
         self.use_fdr = use_fdr
+        self.reg_max = reg_max
         self.reg_scale = reg_scale
         if use_fdr:
             from .fdr import FGLLoss
@@ -407,6 +411,14 @@ class SetCriterion(nn.Module):
         else:
             self.fgl_loss_fn = None
         # [FDR] END
+        # [GO-LSD] BEGIN
+        self.use_golsd = bool(use_golsd and use_fdr)
+        if self.use_golsd:
+            from .fdr import GOLSDLoss
+            self.golsd_loss_fn = GOLSDLoss(temperature=golsd_temp, reg_max=reg_max)
+        else:
+            self.golsd_loss_fn = None
+        # [GO-LSD] END
         self.invalid_cls_logits = invalid_cls_logits
         self.min_obj=-hidden_dim*math.log(0.9)
 
@@ -531,6 +543,37 @@ class SetCriterion(nn.Module):
         return {'loss_fgl': loss}
     # [FDR] END
 
+    # [GO-LSD] BEGIN — DDF on student corners vs final-layer teacher
+    def loss_ddf(self, outputs, targets, indices, num_boxes,
+                 teacher_corners=None, teacher_logits=None):
+        """Decoupled Distillation Focal loss (shallow ← final corner distributions)."""
+        if self.golsd_loss_fn is None or 'pred_corners' not in outputs:
+            device = outputs['pred_boxes'].device
+            return {'loss_ddf': torch.zeros((), device=device)}
+        if teacher_corners is None or teacher_logits is None:
+            return {'loss_ddf': outputs['pred_corners'].sum() * 0.0}
+
+        idx = self._get_src_permutation_idx(indices)
+        matched_ious = None
+        if idx[0].numel() > 0:
+            src_boxes = outputs['pred_boxes'][idx]
+            target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+            ious = torch.diag(box_ops.box_iou(
+                box_ops.box_cxcywh_to_xyxy(src_boxes),
+                box_ops.box_cxcywh_to_xyxy(target_boxes),
+            )[0])
+            matched_ious = ious.detach()
+
+        return self.golsd_loss_fn.compute_loss(
+            pred_corners=outputs['pred_corners'],
+            teacher_corners=teacher_corners,
+            teacher_logits=teacher_logits,
+            matched_idx=idx,
+            matched_ious=matched_ious,
+            invalid_cls_logits=self.invalid_cls_logits,
+        )
+    # [GO-LSD] END
+
     def _get_src_permutation_idx(self, indices):
         # permute predictions following indices
         batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indices)])
@@ -579,16 +622,46 @@ class SetCriterion(nn.Module):
             torch.distributed.all_reduce(num_boxes)
         num_boxes = torch.clamp(num_boxes / get_world_size(), min=1).item()
 
-        # Compute all the requested losses
+        # [GO-LSD] cache per-layer matches; optional union set for boxes/FGL
+        cached_indices = []
+        indices_aux_list = []
+        if 'aux_outputs' in outputs:
+            for aux_outputs in outputs['aux_outputs']:
+                indices_aux = self.matcher(aux_outputs, targets)
+                cached_indices.append(indices_aux)
+                indices_aux_list.append(indices_aux)
+
+        if self.use_golsd and self.golsd_loss_fn is not None and indices_aux_list:
+            from .fdr import GOLSDLoss
+            indices_go = GOLSDLoss.get_go_indices(indices, indices_aux_list)
+            num_boxes_go = sum(len(x[0]) for x in indices_go)
+            num_boxes_go = torch.as_tensor(
+                [num_boxes_go], dtype=torch.float, device=next(iter(outputs.values())).device
+            )
+            if is_dist_avail_and_initialized():
+                torch.distributed.all_reduce(num_boxes_go)
+            num_boxes_go = torch.clamp(num_boxes_go / get_world_size(), min=1).item()
+        else:
+            indices_go = indices
+            num_boxes_go = num_boxes
+
+        # Compute all the requested losses (final layer)
         losses = {}
         for loss in self.losses:
             kwargs = {}
-            losses.update(self.get_loss(loss, outputs, targets, indices, num_boxes, **kwargs))
+            # [GO-LSD] boxes + FGL use matching union when enabled
+            if self.use_golsd and loss in ('boxes', 'fgl'):
+                losses.update(self.get_loss(loss, outputs, targets, indices_go, num_boxes_go, **kwargs))
+            else:
+                losses.update(self.get_loss(loss, outputs, targets, indices, num_boxes, **kwargs))
+
+        teacher_corners = outputs.get('pred_corners', None)
+        teacher_logits = outputs.get('pred_logits', None)
 
         # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
         if 'aux_outputs' in outputs:
             for i, aux_outputs in enumerate(outputs['aux_outputs']):
-                indices = self.matcher(aux_outputs, targets)
+                indices_i = cached_indices[i]
                 for loss in self.losses:
                     if loss == 'masks':
                         # Intermediate masks losses are too costly to compute, we ignore them.
@@ -597,9 +670,23 @@ class SetCriterion(nn.Module):
                     if loss == 'labels':
                         # Logging is enabled only for the last layer
                         kwargs['log'] = False
-                    l_dict = self.get_loss(loss, aux_outputs, targets, indices, num_boxes, **kwargs)
+                    if self.use_golsd and loss in ('boxes', 'fgl'):
+                        l_dict = self.get_loss(
+                            loss, aux_outputs, targets, indices_go, num_boxes_go, **kwargs)
+                    else:
+                        l_dict = self.get_loss(
+                            loss, aux_outputs, targets, indices_i, num_boxes, **kwargs)
                     l_dict = {k + f'_{i}': v for k, v in l_dict.items()}
                     losses.update(l_dict)
+
+                # [GO-LSD] DDF: distill final corners into earlier layers
+                if self.use_golsd and teacher_corners is not None and 'pred_corners' in aux_outputs:
+                    ddf_indices = indices_go if self.use_golsd else indices_i
+                    l_ddf = self.loss_ddf(
+                        aux_outputs, targets, ddf_indices, num_boxes_go,
+                        teacher_corners=teacher_corners, teacher_logits=teacher_logits,
+                    )
+                    losses.update({k + f'_{i}': v for k, v in l_ddf.items()})
 
         if 'enc_outputs' in outputs:
             enc_outputs = outputs['enc_outputs']
@@ -726,6 +813,13 @@ def build(args):
     reg_max = getattr(args, 'reg_max', 32)
     reg_scale = getattr(args, 'reg_scale', 4.0)
     fgl_loss_coef = getattr(args, 'fgl_loss_coef', 0.15)
+    # [GO-LSD]
+    use_golsd = getattr(args, 'use_golsd', False)
+    golsd_temp = getattr(args, 'golsd_temp', 5.0)
+    ddf_loss_coef = getattr(args, 'ddf_loss_coef', 1.5)
+    if use_golsd and not use_fdr:
+        print('[GO-LSD] WARNING: --use_golsd ignored because --use_fdr is off')
+        use_golsd = False
 
     model = DeformableDETR(
         backbone,
@@ -751,6 +845,11 @@ def build(args):
     if use_fdr:
         weight_dict['loss_fgl'] = fgl_loss_coef
         print(f'[FDR] enabled: reg_max={reg_max}, reg_scale={reg_scale}, fgl_loss_coef={fgl_loss_coef}')
+    # [GO-LSD] DDF only appears on aux layers (suffix _i); still register base key for clarity
+    if use_golsd:
+        weight_dict['loss_ddf'] = ddf_loss_coef
+        print(f'[GO-LSD] enabled: temp={golsd_temp}, ddf_loss_coef={ddf_loss_coef} '
+              f'(union match for boxes/FGL; DDF on aux layers)')
     
     if args.masks:
         weight_dict["loss_mask"] = args.mask_loss_coef
@@ -769,6 +868,7 @@ def build(args):
     # [FDR]
     if use_fdr:
         losses.append('fgl')
+    # [GO-LSD] loss_ddf is computed explicitly in forward (not via self.losses list)
 
         
     criterion = SetCriterion(
@@ -776,6 +876,8 @@ def build(args):
         focal_alpha=args.focal_alpha,
         # [FDR]
         use_fdr=use_fdr, reg_max=reg_max, reg_scale=reg_scale,
+        # [GO-LSD]
+        use_golsd=use_golsd, golsd_temp=golsd_temp,
     )
     criterion.to(device)
     postprocessors = {'bbox': PostProcess(invalid_cls_logits, temperature=args.obj_temp/args.hidden_dim)}

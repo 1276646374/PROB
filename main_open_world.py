@@ -160,9 +160,13 @@ def get_args_parser():
                         help='[FDR] weighting-function curvature')
     parser.add_argument('--fgl_loss_coef', default=0.15, type=float,
                         help='[FDR] weight for Fine-Grained Localization loss')
-    # GO-LSD placeholder (Stage-3); ignored until wired
+    # [GO-LSD] Stage-3 — requires --use_fdr
     parser.add_argument('--use_golsd', default=False, action='store_true',
-                        help='[GO-LSD] enable localization self-distillation (Stage-3)')
+                        help='[GO-LSD] enable localization self-distillation (requires --use_fdr)')
+    parser.add_argument('--golsd_temp', default=5.0, type=float,
+                        help='[GO-LSD] DDF distillation temperature T')
+    parser.add_argument('--ddf_loss_coef', default=1.5, type=float,
+                        help='[GO-LSD] weight for Decoupled Distillation Focal loss')
 
     
     # Exemplar replay selection
@@ -357,6 +361,7 @@ def main(args):
             wandb, args.accumulation_steps)
             
         lr_scheduler.step()
+        test_stats = {}
         if args.output_dir:
             checkpoint_paths = [output_dir / 'checkpoint.pth']
             # extra checkpoint before LR drop and every 5 epochs
@@ -369,9 +374,6 @@ def main(args):
                     wandb.log({str(key): val for key, val in test_stats["metrics"].items()})
             elif epoch > args.epochs-6:
                 checkpoint_paths.append(output_dir / f'checkpoint{epoch:04}.pth')
-                
-            else:
-                 test_stats = {}
                     
             for checkpoint_path in checkpoint_paths:
                 utils.save_on_master({
