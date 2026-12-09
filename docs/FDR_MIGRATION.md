@@ -13,7 +13,7 @@
 
 ---
 
-## 开关（后续步骤会加到 `main_open_world.py`）
+## 开关（阶段 2 起才会接到 `main_open_world.py`）
 
 | 参数 | 默认 | 含义 |
 |------|------|------|
@@ -26,14 +26,11 @@
 
 ## 当前进度
 
-**Step 0 — baseline（已完成）**
+**Step 1 — scaffold（已完成，待你验收）**
 
-- 分支：`feat/fdr-golsd`
-- Tag：`fdr-step0-baseline`
-- 已纳入：known/unknown 分析脚本（与 FDR 无关，单独 commit，便于对照实验）
-- 尚未改：模型 / 损失 / decoder
-
-下一目标：**Step 1 — scaffold**（只建 `models/fdr/` 与文档接口，不接入训练）。
+- Tag：`fdr-step1-scaffold`
+- 已建 `models/fdr/` 全套模块；**未**修改 `prob_deformable_detr` / decoder / 训练入口
+- 下一目标：**Step 2 — 接通 FDR**（需你拍板「进入阶段2」）
 
 ---
 
@@ -44,17 +41,32 @@
 | 项 | 内容 |
 |----|------|
 | Tag | `fdr-step0-baseline` |
-| 做了什么 | 建分支；提交分析工具；写本进度文档 |
-| 新增文件 | `tools/analyze_known_unk_distance.py`, `tools/analyze_known_unk_scores.py`, `docs/FDR_MIGRATION.md` |
+| 做了什么 | 建分支；提交分析工具；写进度/思想/计划文档 |
+| 新增文件 | `tools/analyze_known_unk_*.py`, `docs/FDR_MIGRATION.md` 等 |
 | 修改文件 | （无模型改动） |
-| 验证 | `git checkout fdr-step0-baseline` 可回到此点 |
-| 回退 | 此步即为起点 |
+| 回退 | 此步为文档与分析脚本起点 |
 
-### Step 1 — scaffold（待做）
+### Step 1 — scaffold
 
-- 新建 `models/fdr/`：`fdr_head.py`, `fdr_ops.py`, `fgl_loss.py`, `golsd.py`, `__init__.py`
-- **不**接入 `prob_deformable_detr.py` 训练前向
-- Tag 计划：`fdr-step1-scaffold`
+| 项 | 内容 |
+|----|------|
+| Tag | `fdr-step1-scaffold` |
+| 做了什么 | 新建 FDR/GO-LSD 包与 README；import 自检；训练路径零改动 |
+| 新增文件 | 见下表 |
+| 修改文件 | 仅文档：`docs/FDR_MIGRATION.md`、`docs/任务计划.md` |
+| 验证 | `python -c "from models.fdr import FDRHead, FGLLoss, GOLSDLoss, Integral"` |
+| 回退 | `git checkout fdr-step0-baseline` |
+
+**新增文件列表**
+
+| 文件 | 职责 |
+|------|------|
+| `models/fdr/__init__.py` | 导出公共接口 |
+| `models/fdr/README.md` | 模块关系说明 |
+| `models/fdr/fdr_ops.py` | W(n)、Integral、框↔距离 |
+| `models/fdr/fdr_head.py` | 分布头 FDRHead |
+| `models/fdr/fgl_loss.py` | FGL 损失（可调用，训练未接） |
+| `models/fdr/golsd.py` | GO-LSD 骨架（`compute_loss` 显式未实现） |
 
 ### Step 2 — FDR（待做）
 
@@ -80,11 +92,11 @@ git fetch origin
 git tag -l 'fdr-step*'
 
 # 只查看某步
-git checkout fdr-step0-baseline
+git checkout fdr-step1-scaffold
 
 # 让功能分支硬回到某步（会丢该步之后提交；操作前先确认）
 git checkout feat/fdr-golsd
-git reset --hard fdr-step0-baseline
+git reset --hard fdr-step1-scaffold
 ```
 
 ---
