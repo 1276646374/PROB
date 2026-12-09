@@ -26,12 +26,11 @@
 
 ## 当前进度
 
-**Step 3 — GO-LSD（已接通，待你验收）**
+**Step 4 — 配置与对照（已完成，待你拍板默认策略）**
 
-- Tag：`fdr-step3-golsd`
-- `--use_golsd` 依赖 `--use_fdr`；开启后 aux 层计 `loss_ddf`，boxes/FGL 用层间匹配并集
-- 默认：`golsd_temp=5.0`，`ddf_loss_coef=1.5`
-- 下一目标：**Step 4 — 配置与对照实验**（需你拍板）
+- Tag：`fdr-step4-config`
+- 对照入口与结果：`docs/FDR_RESULTS.md`；配置见下 Step 4
+- 下一目标：按你的决定做完整 t1 长训，或保持工程默认双关
 
 ---
 
@@ -103,10 +102,16 @@
 - `use_golsd=1`（且 `use_fdr=1`）：浅层相对最深层 corner 分布做 KL；匹配用 IoU 权重，未匹配用教师 cls 置信度（屏蔽 invalid 类）。  
 - 新参数：`--use_golsd --golsd_temp 5.0 --ddf_loss_coef 1.5`
 
-### Step 4 — config / 验证记录（待做）
+### Step 4 — config / 对照
 
-- 新增 config 脚本；把 smoke / eval 结果记入本文
-- Tag 计划：`fdr-step4-config`
+| 项 | 内容 |
+|----|------|
+| Tag | `fdr-step4-config` |
+| 做了什么 | A/B/C 配置入口；全量分析脚本对照；结果写入 `docs/FDR_RESULTS.md` |
+| 新增文件 | `configs/M_OWOD_PROB_FDR.sh`、`M_OWOD_PROB_FDR_GOLSD.sh`、`COMPARE_ABC_ANALYZE.sh`、`EVAL_T1_ABC.sh`、`docs/FDR_RESULTS.md` |
+| 修改文件 | `tools/analyze_known_unk_{scores,distance}.py`（补 FDR/GO-LSD 开关）、文档 |
+| 验证 | 全量 10246 图 A/B/C median 表（见 RESULTS）；B/C 为 1-epoch smoke，IoU 暂低于 A |
+| 回退 | `git checkout fdr-step3-golsd` |
 
 ---
 

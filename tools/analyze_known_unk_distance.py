@@ -76,6 +76,14 @@ def get_args():
     p.add_argument('--invalid_cls_logits', action='store_true')
     p.add_argument('--lr_backbone', type=float, default=2e-5)
     p.add_argument('--train_set', default='owod_t1_train')
+    # [FDR] / [GO-LSD] — must match how the ckpt was trained
+    p.add_argument('--use_fdr', action='store_true')
+    p.add_argument('--reg_max', type=int, default=32)
+    p.add_argument('--reg_scale', type=float, default=4.0)
+    p.add_argument('--fgl_loss_coef', type=float, default=0.15)
+    p.add_argument('--use_golsd', action='store_true')
+    p.add_argument('--golsd_temp', type=float, default=5.0)
+    p.add_argument('--ddf_loss_coef', type=float, default=1.5)
     return p.parse_args()
 
 
@@ -131,7 +139,8 @@ def main():
 
         outputs_for_match = {
             k: v for k, v in outputs.items()
-            if k not in ('aux_outputs', 'enc_outputs', 'pred_obj')
+            if k not in ('aux_outputs', 'enc_outputs', 'pred_obj',
+                         'pred_corners', 'pred_boxes_init')
         }
         indices = matcher(outputs_for_match, targets)
 
