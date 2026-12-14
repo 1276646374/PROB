@@ -208,18 +208,20 @@ C 未进入 T2–T4。
 2. **GO-LSD（C）当前实现不可作为默认组件**。  
 3. 默认对外权重仍建议：**未验证新设置前，生产/对照默认原 PROB（A）**；FDR 作为可选增强开关保留。
 
-### 5.2 可选后续（按优先级）
+### 5.2 后续进展（step6 已记录）
 
-1. **降 FGL / 调 refine**，在保持 U-Recall 的同时减轻 class_error 与 AP 损伤；  
-2. **针对性加强分类/未知分数校准**（不先动 objectness 公式）；  
-3. **重设计 GO-LSD 强度与匹配解耦** 后小规模 T1 复验；  
-4. 若需更强叙事，可补定性可视化（known/unknown 框质量）与 IoU 分布表。
+- 推理框质量门控：`docs/BOX_QUALITY_GATE_笔记.md`（entropy 救 U_AP，A-OSE 仍差）。  
+- 冲一区思路：`docs/冲一区路线_思路.md`（优先可学习/约束的三路融合，主指标+A-OSE 验收）。  
+- GO-LSD 仍不作为默认组件。
 
 ### 5.3 关键路径速查
 
 ```text
 思想：     docs/思想大纲.md
 本总结：   docs/PROB_FDR_实验总结.md
+门控笔记： docs/BOX_QUALITY_GATE_笔记.md
+一区思路： docs/冲一区路线_思路.md
+里程碑：   docs/MILESTONES.md
 B 日志：   exps/MOWODB/PROB_FDR/{t1,t2,t2_ft,t3,t3_ft,t4,t4_ft}/log.txt
 A 日志：   exps/MOWODB/PROB/{...}/log.txt
 流水线：   configs/M_OWOD_PROB_FDR_T2FT_TO_T4.sh

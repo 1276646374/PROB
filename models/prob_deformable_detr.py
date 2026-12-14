@@ -32,6 +32,31 @@ def _get_clones(module, N):
     return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
 
 
+def box_quality_from_corners(pred_corners: torch.Tensor, reg_max: int = 32, mode: str = 'peak'):
+    """Per-query box confidence from FDR edge distributions (inference gate).
+
+    Args:
+        pred_corners: [B, Q, 4 * (reg_max + 1)] raw corner logits
+        reg_max: FDR bin index max (bins = reg_max + 1)
+        mode: 'peak' = mean of max-bin prob over 4 edges;
+              'entropy' = mean of (1 - H/log K) over 4 edges (sharp → 1)
+
+    Returns:
+        q: [B, Q] in (0, 1], higher = sharper / more confident box distribution
+    """
+    bins = reg_max + 1
+    b, qn, c = pred_corners.shape
+    assert c == 4 * bins, f'pred_corners last dim {c} != 4*(reg_max+1)={4 * bins}'
+    probs = F.softmax(pred_corners.reshape(b, qn, 4, bins), dim=-1)
+    if mode == 'peak':
+        return probs.max(dim=-1).values.mean(dim=-1)
+    if mode == 'entropy':
+        log_k = math.log(float(bins))
+        ent = -(probs * (probs.clamp_min(1e-8).log())).sum(dim=-1)  # [B,Q,4]
+        return (1.0 - ent / log_k).clamp(0.0, 1.0).mean(dim=-1)
+    raise ValueError(f'unknown box quality mode: {mode}')
+
+
 def sigmoid_focal_loss(inputs, targets, num_boxes, alpha: float = 0.25, gamma: float = 2, num_classes: int = 81, empty_weight: float = 0.1):
     """
     Loss used in RetinaNet for dense detection: https://arxiv.org/abs/1708.02002.
@@ -745,11 +770,31 @@ class SetCriterion(nn.Module):
 
 class PostProcess(nn.Module):
     """ This module converts the model's output into the format expected by the coco api"""
-    def __init__(self, invalid_cls_logits, temperature=1, pred_per_im=100):
+    def __init__(self, invalid_cls_logits, temperature=1, pred_per_im=100,
+                 box_quality_gate=False, box_quality_replace_obj=False,
+                 box_quality_gamma=1.0, box_quality_mode='peak', reg_max=32):
         super().__init__()
         self.temperature=temperature
         self.invalid_cls_logits=invalid_cls_logits
         self.pred_per_im=pred_per_im
+        # OW score gate: score ∝ cls × obj × q(box)^gamma  (inference-only; needs pred_corners)
+        self.box_quality_gate = bool(box_quality_gate)
+        # Ablation: score ∝ cls × q(box)^gamma  (drop objectness; test only)
+        self.box_quality_replace_obj = bool(box_quality_replace_obj)
+        self.box_quality_gamma = float(box_quality_gamma)
+        self.box_quality_mode = box_quality_mode
+        self.reg_max = int(reg_max)
+
+    def _box_quality(self, outputs):
+        corners = outputs.get('pred_corners', None)
+        if corners is None:
+            raise RuntimeError(
+                'box quality scoring requires outputs["pred_corners"] '
+                '(enable --use_fdr so FDR corner logits are exposed).')
+        q = box_quality_from_corners(corners, reg_max=self.reg_max, mode=self.box_quality_mode)
+        if self.box_quality_gamma != 1.0:
+            q = q.clamp_min(1e-6).pow(self.box_quality_gamma)
+        return q
 
     @torch.no_grad()
     def forward(self, outputs, target_sizes):
@@ -766,8 +811,19 @@ class PostProcess(nn.Module):
         assert len(out_logits) == len(target_sizes)
         assert target_sizes.shape[1] == 2
 
-        obj_prob = torch.exp(-self.temperature*pred_obj).unsqueeze(-1)
-        prob = obj_prob*out_logits.sigmoid()
+        cls_prob = out_logits.sigmoid()
+
+        # Ablation: replace objectness with box quality q  →  score = cls × q
+        if self.box_quality_replace_obj:
+            q = self._box_quality(outputs)
+            prob = cls_prob * q.unsqueeze(-1)
+        else:
+            obj_prob = torch.exp(-self.temperature*pred_obj).unsqueeze(-1)
+            prob = obj_prob * cls_prob
+            # [OW box-quality gate] score = cls × obj × q
+            if self.box_quality_gate:
+                q = self._box_quality(outputs)
+                prob = prob * q.unsqueeze(-1)
 
         topk_values, topk_indexes = torch.topk(prob.view(out_logits.shape[0], -1), self.pred_per_im, dim=1)
         scores = topk_values
@@ -918,7 +974,26 @@ def build(args):
         use_golsd=use_golsd, golsd_temp=golsd_temp,
     )
     criterion.to(device)
-    postprocessors = {'bbox': PostProcess(invalid_cls_logits, temperature=args.obj_temp/args.hidden_dim)}
+    box_quality_gate = getattr(args, 'box_quality_gate', False)
+    box_quality_replace_obj = getattr(args, 'box_quality_replace_obj', False)
+    if box_quality_gate and box_quality_replace_obj:
+        raise ValueError('Use only one of --box_quality_gate and --box_quality_replace_obj')
+    postprocessors = {'bbox': PostProcess(
+        invalid_cls_logits,
+        temperature=args.obj_temp / args.hidden_dim,
+        box_quality_gate=box_quality_gate,
+        box_quality_replace_obj=box_quality_replace_obj,
+        box_quality_gamma=getattr(args, 'box_quality_gamma', 1.0),
+        box_quality_mode=getattr(args, 'box_quality_mode', 'peak'),
+        reg_max=getattr(args, 'reg_max', 32),
+    )}
+    if box_quality_replace_obj:
+        print(f'[Ablation] REPLACE objectness with q_box: mode={getattr(args, "box_quality_mode", "peak")}, '
+              f'gamma={getattr(args, "box_quality_gamma", 1.0)} (score = cls × q_box^gamma)')
+    elif box_quality_gate:
+        print(f'[OW-Gate] box quality ON: mode={getattr(args, "box_quality_mode", "peak")}, '
+              f'gamma={getattr(args, "box_quality_gamma", 1.0)} '
+              f'(score = obj × cls × q_box^gamma)')
     exemplar_selection = ExemplarSelection(args, num_classes, matcher, invalid_cls_logits, temperature=args.obj_temp/args.hidden_dim)
     if args.masks:
         postprocessors['segm'] = PostProcessSegm()

@@ -12,26 +12,34 @@
 | `fdr-step3-golsd` | GO-LSD 接线 |
 | `fdr-step4-config` | A/B/C 配置与对照 |
 | `fdr-step4.1-refine` | FDR 分层头 + decoder refine 修复 |
-| **`fdr-step5-mowod-success`** | **仅 FDR 在 M-OWOD T1–T4 跑通并判定有条件成功**（不含后续框质量门控） |
+| **`fdr-step5-mowod-success`** | **仅 FDR 在 M-OWOD T1–T4 跑通并判定有条件成功**（不含框质量门控） |
+| **`fdr-step6-box-quality-ablation`** | **推理门控 + 用 q 替换物体性消融**（代码与笔记；未达一区主贡献标准） |
 
-## 本阶段（step5）包含什么
+## step5（FDR 成功）包含什么
 
 - 仅 FDR 训练配置：`configs/M_OWOD_PROB_FDR*.sh`（含 T2 / t2_ft→T4 流水线）
-- 无效框 clamp 等训练稳定性修复：`models/fdr/fdr_ops.py`
+- 无效框 clamp：`models/fdr/fdr_ops.py`
 - 实验总结：`docs/PROB_FDR_实验总结.md`
 
-## 本阶段不包含
+## step6（门控消融）包含什么
 
-- 框质量门控（思路 1 / `--box_quality_gate`）——作为 **下一步** 单独存档
-- `exps/` 下权重与日志（默认 gitignore；本地目录 `exps/MOWODB/PROB_FDR/` 请自行备份）
+- 推理开关：`--box_quality_gate` / `--box_quality_replace_obj`
+- 评测脚本：`configs/EVAL_BOX_QUALITY_GATE_T1.sh`、`EVAL_REPLACE_OBJ_WITH_Q_T1.sh`
+- 笔记：`docs/BOX_QUALITY_GATE_笔记.md`
+- 冲一区思路：`docs/冲一区路线_思路.md`
 
-## 如何回到本阶段代码
+## 不含 / 需本地保留
+
+- `exps/` 权重与评测日志（gitignore）：`exps/MOWODB/PROB_FDR/` 及 `eval_box_gate_t1/`、`eval_replace_obj_t1/`
+
+## 如何回退
 
 ```bash
 git fetch --tags
+# 仅 FDR 成功底版（无门控代码）
 git checkout fdr-step5-mowod-success
-# 或新建分支继续改而不动 tag：
-git checkout -b work-from-fdr-success fdr-step5-mowod-success
+# 含门控/消融代码的记录点
+git checkout fdr-step6-box-quality-ablation
 ```
 
 ## 权重路径（本地）
