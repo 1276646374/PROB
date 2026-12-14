@@ -103,19 +103,31 @@ def translate_gt(gt: torch.Tensor, reg_max: int, reg_scale: float, up: torch.Ten
     return indices, weight_right, weight_left
 
 
-def distance2bbox(points: torch.Tensor, distance: torch.Tensor, reg_scale: float):
+def distance2bbox(
+    points: torch.Tensor,
+    distance: torch.Tensor,
+    reg_scale: float,
+    eps: float = 1e-4,
+):
     """边距离 → cxcywh 框。
 
     Args:
         points: 参考框 [..., 4] = (cx, cy, w, h)
         distance: 四边距离 [..., 4]（左、上、右、下，与 D-FINE 一致）
         reg_scale: 与 W(n) 配套的尺度
+        eps: 最小边长，避免翻转/零面积框导致 matcher GIoU assert 崩溃
+
+    Note:
+        大边距时 x2<x1 / y2<y1 会出现；这里强制合法后再转 cxcywh。
     """
     reg_scale = abs(reg_scale)
     x1 = points[..., 0] - (0.5 * reg_scale + distance[..., 0]) * (points[..., 2] / reg_scale)
     y1 = points[..., 1] - (0.5 * reg_scale + distance[..., 1]) * (points[..., 3] / reg_scale)
     x2 = points[..., 0] + (0.5 * reg_scale + distance[..., 2]) * (points[..., 2] / reg_scale)
     y2 = points[..., 1] + (0.5 * reg_scale + distance[..., 3]) * (points[..., 3] / reg_scale)
+    # Keep xyxy ordered so box_cxcywh_to_xyxy → GIoU never hits inverted boxes
+    x2 = torch.maximum(x2, x1 + eps)
+    y2 = torch.maximum(y2, y1 + eps)
     bboxes = torch.stack([x1, y1, x2, y2], -1)
     return box_xyxy_to_cxcywh(bboxes)
 
