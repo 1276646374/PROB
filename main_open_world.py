@@ -178,13 +178,17 @@ def get_args_parser():
     # score ∝ sigmoid(cls) × obj × q(box)^gamma ; q from FDR corner distributions.
     # Requires --use_fdr (pred_corners). No re-training needed.
     parser.add_argument('--box_quality_gate', default=False, action='store_true',
-                        help='[OW-Gate] multiply FDR box confidence into detection scores at inference')
+                        help='[OW-Gate] fuse FDR box confidence into detection scores at inference')
     parser.add_argument('--box_quality_replace_obj', default=False, action='store_true',
                         help='[Ablation] replace objectness with q(box): score=cls×q (needs --use_fdr; test only)')
     parser.add_argument('--box_quality_gamma', default=1.0, type=float,
                         help='[OW-Gate] exponent on q(box); >1 = stronger suppression of blurry boxes')
     parser.add_argument('--box_quality_mode', default='peak', choices=['peak', 'entropy'],
                         help='[OW-Gate] peak=mean max-bin prob; entropy=1-normalized entropy')
+    parser.add_argument('--box_quality_fusion', default='mul', choices=['mul', 'soft', 'objcond'],
+                        help='[OW-Gate] mul: cls×obj×q; soft: cls×obj×(τ+(1-τ)q); objcond: cls×obj×((1-obj)+obj×q)')
+    parser.add_argument('--box_quality_tau', default=0.5, type=float,
+                        help='[OW-Gate] soft-fusion floor τ in [0,1]; higher = milder gate')
 
     # Exemplar replay selection
     parser.add_argument('--num_inst_per_class', default=50, type=int, help="number of instances per class")

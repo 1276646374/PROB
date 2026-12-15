@@ -772,18 +772,21 @@ class PostProcess(nn.Module):
     """ This module converts the model's output into the format expected by the coco api"""
     def __init__(self, invalid_cls_logits, temperature=1, pred_per_im=100,
                  box_quality_gate=False, box_quality_replace_obj=False,
-                 box_quality_gamma=1.0, box_quality_mode='peak', reg_max=32):
+                 box_quality_gamma=1.0, box_quality_mode='peak', reg_max=32,
+                 box_quality_fusion='mul', box_quality_tau=0.5):
         super().__init__()
         self.temperature=temperature
         self.invalid_cls_logits=invalid_cls_logits
         self.pred_per_im=pred_per_im
-        # OW score gate: score ∝ cls × obj × q(box)^gamma  (inference-only; needs pred_corners)
+        # OW score gate: fuse q(box) with cls×obj (inference-only; needs pred_corners)
         self.box_quality_gate = bool(box_quality_gate)
         # Ablation: score ∝ cls × q(box)^gamma  (drop objectness; test only)
         self.box_quality_replace_obj = bool(box_quality_replace_obj)
         self.box_quality_gamma = float(box_quality_gamma)
         self.box_quality_mode = box_quality_mode
         self.reg_max = int(reg_max)
+        self.box_quality_fusion = box_quality_fusion
+        self.box_quality_tau = float(box_quality_tau)
 
     def _box_quality(self, outputs):
         corners = outputs.get('pred_corners', None)
@@ -795,6 +798,20 @@ class PostProcess(nn.Module):
         if self.box_quality_gamma != 1.0:
             q = q.clamp_min(1e-6).pow(self.box_quality_gamma)
         return q
+
+    def _fuse_obj_q(self, obj_prob, q):
+        """Fuse objectness [B,Q,1] with box quality [B,Q] → factor [B,Q,1]."""
+        q = q.unsqueeze(-1)
+        if self.box_quality_fusion == 'mul':
+            return obj_prob * q
+        if self.box_quality_fusion == 'soft':
+            # milder: keep floor τ so q cannot fully dominate ranking
+            tau = min(max(self.box_quality_tau, 0.0), 1.0)
+            return obj_prob * (tau + (1.0 - tau) * q)
+        if self.box_quality_fusion == 'objcond':
+            # apply q only where objectness is high: (1-obj)+obj*q
+            return obj_prob * ((1.0 - obj_prob) + obj_prob * q)
+        raise ValueError(f'unknown box_quality_fusion: {self.box_quality_fusion}')
 
     @torch.no_grad()
     def forward(self, outputs, target_sizes):
@@ -819,11 +836,11 @@ class PostProcess(nn.Module):
             prob = cls_prob * q.unsqueeze(-1)
         else:
             obj_prob = torch.exp(-self.temperature*pred_obj).unsqueeze(-1)
-            prob = obj_prob * cls_prob
-            # [OW box-quality gate] score = cls × obj × q
             if self.box_quality_gate:
                 q = self._box_quality(outputs)
-                prob = prob * q.unsqueeze(-1)
+                prob = cls_prob * self._fuse_obj_q(obj_prob, q)
+            else:
+                prob = obj_prob * cls_prob
 
         topk_values, topk_indexes = torch.topk(prob.view(out_logits.shape[0], -1), self.pred_per_im, dim=1)
         scores = topk_values
@@ -978,6 +995,8 @@ def build(args):
     box_quality_replace_obj = getattr(args, 'box_quality_replace_obj', False)
     if box_quality_gate and box_quality_replace_obj:
         raise ValueError('Use only one of --box_quality_gate and --box_quality_replace_obj')
+    fusion = getattr(args, 'box_quality_fusion', 'mul')
+    tau = getattr(args, 'box_quality_tau', 0.5)
     postprocessors = {'bbox': PostProcess(
         invalid_cls_logits,
         temperature=args.obj_temp / args.hidden_dim,
@@ -986,14 +1005,15 @@ def build(args):
         box_quality_gamma=getattr(args, 'box_quality_gamma', 1.0),
         box_quality_mode=getattr(args, 'box_quality_mode', 'peak'),
         reg_max=getattr(args, 'reg_max', 32),
+        box_quality_fusion=fusion,
+        box_quality_tau=tau,
     )}
     if box_quality_replace_obj:
         print(f'[Ablation] REPLACE objectness with q_box: mode={getattr(args, "box_quality_mode", "peak")}, '
               f'gamma={getattr(args, "box_quality_gamma", 1.0)} (score = cls × q_box^gamma)')
     elif box_quality_gate:
-        print(f'[OW-Gate] box quality ON: mode={getattr(args, "box_quality_mode", "peak")}, '
-              f'gamma={getattr(args, "box_quality_gamma", 1.0)} '
-              f'(score = obj × cls × q_box^gamma)')
+        print(f'[OW-Gate] fusion={fusion}, mode={getattr(args, "box_quality_mode", "peak")}, '
+              f'gamma={getattr(args, "box_quality_gamma", 1.0)}, tau={tau}')
     exemplar_selection = ExemplarSelection(args, num_classes, matcher, invalid_cls_logits, temperature=args.obj_temp/args.hidden_dim)
     if args.masks:
         postprocessors['segm'] = PostProcessSegm()
