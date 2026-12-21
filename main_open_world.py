@@ -173,6 +173,11 @@ def get_args_parser():
                         help='[GO-LSD] DDF distillation temperature T')
     parser.add_argument('--ddf_loss_coef', default=1.5, type=float,
                         help='[GO-LSD] weight for Decoupled Distillation Focal loss')
+    # [LQC] requires --use_fdr; default off
+    parser.add_argument('--use_lqc', default=False, action='store_true',
+                        help='[LQC] supervise FDR entropy confidence with matched IoU')
+    parser.add_argument('--lqc_loss_coef', default=0.5, type=float,
+                        help='[LQC] weight for localization-quality calibration loss')
 
     ################ OW box-quality gate (inference) ################
     # score ∝ sigmoid(cls) × obj × q(box)^gamma ; q from FDR corner distributions.
@@ -427,8 +432,13 @@ def main(args):
                             
             
     if args.exemplar_replay_selection:
+        # All ranks must run selection (all_gather), but only rank0 writes the txt.
+        # Concurrent multi-GPU writes previously corrupted learned_owod_*_ft.txt.
         image_sorted_scores = get_exemplar_replay(model,exemplar_selection, device, data_loader_train)
-        create_ft_dataset(args, image_sorted_scores)
+        if utils.is_main_process():
+            create_ft_dataset(args, image_sorted_scores)
+        if args.distributed:
+            torch.distributed.barrier()
             
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
@@ -502,12 +512,30 @@ def create_ft_dataset(args, image_sorted_scores):
     np.random.shuffle(save_imgs)
     if len(save_imgs)> args.exemplar_replay_max_length:
         save_imgs=save_imgs[:args.exemplar_replay_max_length]
+
+    # Drop IDs whose JPEG is missing (guards against corrupted keys).
+    img_root = os.path.join(args.data_root, 'JPEGImages')
+    valid_imgs = []
+    for line in save_imgs:
+        line = str(line).strip()
+        if not line:
+            continue
+        if os.path.isfile(os.path.join(img_root, line + '.jpg')):
+            valid_imgs.append(line)
+        else:
+            print(f'warning: skip missing exemplar image {line}')
+    if len(valid_imgs) < len(save_imgs):
+        print(f'kept {len(valid_imgs)}/{len(save_imgs)} exemplar images after existence check')
+    save_imgs = valid_imgs
     
     os.makedirs(tmp_dir, exist_ok=True)
-    with open(tmp_dir+args.exemplar_replay_cur_file, 'w') as f:
+    out_path = tmp_dir + args.exemplar_replay_cur_file
+    tmp_path = out_path + '.tmp'
+    with open(tmp_path, 'w') as f:
         for line in save_imgs:
             f.write(line)
             f.write('\n')
+    os.replace(tmp_path, out_path)
     return
     
 

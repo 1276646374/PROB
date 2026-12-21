@@ -437,7 +437,9 @@ class SetCriterion(nn.Module):
                  # [FDR]
                  use_fdr=False, reg_max=32, reg_scale=4.0,
                  # [GO-LSD]
-                 use_golsd=False, golsd_temp=5.0):
+                 use_golsd=False, golsd_temp=5.0,
+                 # [LQC]
+                 use_lqc=False):
         """ Create the criterion.
         Parameters:
             num_classes: number of object categories, omitting the special no-object category
@@ -475,6 +477,8 @@ class SetCriterion(nn.Module):
         else:
             self.golsd_loss_fn = None
         # [GO-LSD] END
+        # [LQC] calibrate entropy concentration q toward matched IoU
+        self.use_lqc = bool(use_lqc and use_fdr)
         self.invalid_cls_logits = invalid_cls_logits
         self.min_obj=-hidden_dim*math.log(0.9)
 
@@ -599,6 +603,32 @@ class SetCriterion(nn.Module):
         return {'loss_fgl': loss}
     # [FDR] END
 
+    # [LQC] BEGIN — soft BCE between distribution concentration and matched IoU
+    def loss_lqc(self, outputs, targets, indices, num_boxes):
+        """Pull entropy box confidence q toward detached matched IoU."""
+        if 'pred_corners' not in outputs or 'pred_boxes' not in outputs:
+            device = outputs['pred_boxes'].device
+            return {'loss_lqc': torch.zeros((), device=device)}
+
+        idx = self._get_src_permutation_idx(indices)
+        if idx[0].numel() == 0:
+            return {'loss_lqc': outputs['pred_corners'].sum() * 0.0}
+
+        src_corners = outputs['pred_corners'][idx]
+        q = box_quality_from_corners(
+            src_corners.unsqueeze(0), reg_max=self.reg_max, mode='entropy'
+        ).squeeze(0)
+        src_boxes = outputs['pred_boxes'][idx]
+        target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+        iou = torch.diag(box_ops.box_iou(
+            box_ops.box_cxcywh_to_xyxy(src_boxes),
+            box_ops.box_cxcywh_to_xyxy(target_boxes),
+        )[0]).detach().clamp(0.0, 1.0)
+        q = q.clamp(1e-6, 1.0 - 1e-6)
+        loss = -(iou * q.log() + (1.0 - iou) * (1.0 - q).log()).mean()
+        return {'loss_lqc': loss}
+    # [LQC] END
+
     # [GO-LSD] BEGIN — DDF on student corners vs final-layer teacher
     def loss_ddf(self, outputs, targets, indices, num_boxes,
                  teacher_corners=None, teacher_logits=None):
@@ -651,6 +681,8 @@ class SetCriterion(nn.Module):
             'masks': self.loss_masks,
             # [FDR]
             'fgl': self.loss_fgl,
+            # [LQC]
+            'lqc': self.loss_lqc,
         }
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
@@ -930,6 +962,11 @@ def build(args):
     if use_golsd and not use_fdr:
         print('[GO-LSD] WARNING: --use_golsd ignored because --use_fdr is off')
         use_golsd = False
+    use_lqc = getattr(args, 'use_lqc', False)
+    lqc_loss_coef = getattr(args, 'lqc_loss_coef', 1.0)
+    if use_lqc and not use_fdr:
+        print('[LQC] WARNING: --use_lqc ignored because --use_fdr is off')
+        use_lqc = False
 
     model = DeformableDETR(
         backbone,
@@ -961,6 +998,9 @@ def build(args):
         weight_dict['loss_ddf'] = ddf_loss_coef
         print(f'[GO-LSD] enabled: temp={golsd_temp}, ddf_loss_coef={ddf_loss_coef} '
               f'(union match for boxes/FGL; DDF on aux layers)')
+    if use_lqc:
+        weight_dict['loss_lqc'] = lqc_loss_coef
+        print(f'[LQC] enabled: lqc_loss_coef={lqc_loss_coef}')
     
     if args.masks:
         weight_dict["loss_mask"] = args.mask_loss_coef
@@ -979,6 +1019,8 @@ def build(args):
     # [FDR]
     if use_fdr:
         losses.append('fgl')
+    if use_lqc:
+        losses.append('lqc')
     # [GO-LSD] loss_ddf is computed explicitly in forward (not via self.losses list)
 
         
@@ -989,6 +1031,7 @@ def build(args):
         use_fdr=use_fdr, reg_max=reg_max, reg_scale=reg_scale,
         # [GO-LSD]
         use_golsd=use_golsd, golsd_temp=golsd_temp,
+        use_lqc=use_lqc,
     )
     criterion.to(device)
     box_quality_gate = getattr(args, 'box_quality_gate', False)
